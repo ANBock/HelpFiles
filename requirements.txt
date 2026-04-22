@@ -1,0 +1,5 @@
+gooey>=1.0.8
+schedule>=1.2.0
+requests>=2.31.0
+# Windows only — provides COM access to the local Outlook desktop app
+pywin32>=306; sys_platform == "win32"
