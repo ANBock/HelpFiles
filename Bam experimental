@@ -1,0 +1,2183 @@
+"""BAM On-Demand — Lightweight AI + JLV with on-demand data fetching.
+
+Uses the BAM_AI_Assistant GUI shell but adds:
+  • JLV browser (visible Edge) for CITC + VA Health Summaries
+  • Azure OpenAI API (Call_LLM) instead of Copilot tab pool
+  • Passive JLV listeners capture patToken/headers on patient load
+  • All AI calls are ON-DEMAND only — no automatic summary
+  • Free-text search across CPRS + JLV data
+  • Exclusion/filtering for token reduction
+
+DATA ROUTING (current):
+  • current_note  → CPRS named pipe (only this goes through pipe)
+  • health_summary_4yr, progress_notes → JLV (VA Summaries + CITC)
+  • All other methods → JLV
+  • CPRS pipe fetch code is PRESERVED for future use
+"""
+
+import os
+import sys
+import json
+import base64
+import time
+import asyncio
+import threading
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+from datetime import datetime
+import datetime as dt_module
+import re
+import uuid
+import traceback
+import shutil
+
+# Windows pipe imports
+import win32pipe
+import win32file
+import pywintypes
+
+# Playwright for JLV browser automation
+from playwright.async_api import async_playwright, Response, BrowserContext
+
+# HTML parsing
+from bs4 import BeautifulSoup
+from markdownify import markdownify as md
+
+# Azure OpenAI
+from openai import AzureOpenAI, APIError, RateLimitError
+
+# HTML display in tkinter
+from tkhtmlview import HTMLScrolledText
+
+# Date parsing
+from dateutil import parser as dateutil_parser
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+
+# --- JLV Browser ---
+Headless = False  # Visible browser so user can see PIV authentication
+BAM_EDGE_PROFILE_DIR = os.path.join(
+    os.environ.get('LOCALAPPDATA', ''), 'CPRSBooster', 'EdgeProfile'
+)
+os.makedirs(BAM_EDGE_PROFILE_DIR, exist_ok=True)
+
+# --- Azure OpenAI API ---
+API_KEY_FILE_PATH = (
+    r"\\v23.med.va.gov\apps\GUI\Local_Site_GUI\MIN\CPRSBOOSTER"
+    r"\ApplicationFiles\J-Booster\Support.txt"
+)
+AZURE_ENDPOINT = 'https://spd-prod-openai-va-apim.azure-api.us/api'
+API_VERSION = "2024-02-15-preview"
+LLM_MODEL = "gpt-4.1"
+
+# --- Named Pipes (CPRS ↔ AHK) ---
+COMMAND_PIPE_NAME = r'\\.\pipe\CPRSBoosterCommands'
+DATA_PIPE_NAME = r'\\.\pipe\CPRSBoosterData'
+
+# --- OneDrive Paths ---
+def _get_onedrive():
+    od = os.environ.get('ONEDRIVE')
+    if not od:
+        messagebox.showerror("Error", "ONEDRIVE environment variable not found")
+        sys.exit(1)
+    return od
+
+ONEDRIVE_ROOT = _get_onedrive()
+AI_PATH = os.path.join(ONEDRIVE_ROOT, "CPRSBooster", "AI")
+BUTTON_PROMPTS_PATH = os.path.join(AI_PATH, "BAM_Button_Prompts")
+MASTER_PROMPTS_PATH = (
+    r"\\v23.med.va.gov\apps\GUI\Local_Site_GUI\MIN\CPRSBOOSTER"
+    r"\AIPrompts\BAM_Button_Prompts"
+)
+MASTER_FILES = [
+    "CreateDischargeSummary.BstrBAM_AI",
+    "OneYearSummary.BstrBAM_AI",
+    "SummarizeCurrentNote.BstrBAM_AI",
+    "YearbyYearSummary.BstrBAM_AI",
+    "DefaultSystemPrompt.BstrBAM_AI",
+]
+EXCLUSION_PATH = os.path.join(AI_PATH, "BAM_Exclusions")
+EXCLUSION_FILE_PATH = os.path.join(EXCLUSION_PATH, "CPRS_Note_Title_Words_To_Exclude.txt")
+MASTER_EXCLUSION_PATH = (
+    r"\\v23.med.va.gov\apps\GUI\Local_Site_GUI\MIN\CPRSBOOSTER"
+    r"\AIPrompts\BAM_Exclusions"
+)
+MASTER_EXCLUSION_FILE = os.path.join(MASTER_EXCLUSION_PATH, "CPRS_Note_Title_Words_To_Exclude.txt")
+
+# Ensure directories exist
+os.makedirs(AI_PATH, exist_ok=True)
+os.makedirs(BUTTON_PROMPTS_PATH, exist_ok=True)
+os.makedirs(EXCLUSION_PATH, exist_ok=True)
+
+# --- Token / Chunking ---
+MAX_CHARS_PER_CHUNK = 500000  # ~167k tokens — probing GPT-4.1's 1M token context window
+
+# --- CITC ---
+Max_CITC_Records = 30
+skip_keywords = [
+    'after visit', 'insurance', 'avs', 'travel', 'sheet', 'consent',
+    'strip', 'anesthesia', ' only ', 'lab ', 'infusion', 'event',
+    'transition', 'QUESTIONNAIRE',
+]
+ImportantSectionIDs = [
+    'ReasonforVisit', 'HistoryofPresentIllness', 'PlanofCare/Treatment',
+    'Assessment', 'MiscellaneousNotes', 'Procedures', 'Results',
+    'ReasonforReferral', 'ProcedureNotes', 'NursingNote', 'NursesNote',
+]
+
+# --- CPRS section config ---
+HEALTH_SUMMARY_SECTIONS = ['RXOP', 'IP', 'PN', 'DCS', 'CH', 'MIC', 'CY', 'SP']
+
+CPRS_SECTIONS = {
+    'IP':   {'title': 'Imaging Profile',       'label': 'Imaging_Profile'},
+    'MEDF': {'title': 'Med Full Report',        'label': 'Med_Full_Report'},
+    'SR':   {'title': 'Surgery Rpt (OR/NON)',   'label': 'Surgery_Report'},
+    'DI':   {'title': 'Dietetics',              'label': 'Dietetics'},
+    'OE':   {'title': 'Outpatient Encounter',   'label': 'Outpatient_Encounter'},
+    'ST':   {'title': 'Skin Tests',             'label': 'Skin_Tests'},
+    'BDEM': {'title': 'Brief Demographics',     'label': 'Demographics'},
+    'BADR': {'title': 'Brief Adv React/All',    'label': 'Adverse_Reactions'},
+    'VS':   {'title': 'Vital Signs',            'label': 'Vital_Signs'},
+    'PLL':  {'title': 'All Problems',           'label': 'Problem_List'},
+    'RXOP': {'title': 'Outpatient Pharmacy',    'label': 'Outpatient_Pharmacy'},
+    'RXUD': {'title': 'Unit Dose Pharmacy',     'label': 'Unit_Dose_Pharmacy'},
+    'RXIV': {'title': 'IV Pharmacy',            'label': 'IV_Pharmacy'},
+    'ORC':  {'title': 'Current Orders',         'label': 'Current_Orders'},
+    'PN':   {'title': 'Progress Notes',         'label': 'Progress_Notes'},
+    'DCS':  {'title': 'Discharge Summary',      'label': 'Discharge_Summary'},
+    'CH':   {'title': 'Chem & Hematology',      'label': 'Chemistry_Hematology'},
+    'MIC':  {'title': 'Microbiology',           'label': 'Microbiology'},
+    'CY':   {'title': 'Cytopathology',          'label': 'Cytopathology'},
+    'SP':   {'title': 'Surgical Pathology',     'label': 'Surgical_Pathology'},
+    'CVF':  {'title': 'Fut Clinic Visits',      'label': 'Future_Clinic_Visits'},
+    'CVP':  {'title': 'Past Clinic Visits',     'label': 'Past_Clinic_Visits'},
+    'IM':   {'title': 'Immunizations',          'label': 'Immunizations'},
+    'ED':   {'title': 'Education (max 4 years)','label': 'Education'},
+    'EXAM': {'title': 'Exams Latest (max 4 years)', 'label': 'Exams_Latest'},
+}
+
+# Data extraction methods — CPRS + JLV
+# NOTE: health_summary_4yr and progress_notes now route to JLV (not CPRS pipes).
+# The CPRS pipe fetch code is preserved for current_note and potential future use.
+DATA_METHODS = {
+    # CPRS method (via named pipe to AHK) — only current note uses this
+    "current_note": {
+        "display": "Current Note (fast, active note only)",
+        "source": "cprs",
+    },
+    # These USED to go through CPRS pipes — now route to JLV (VA Summaries + CITC)
+    # CPRS pipe fetch code is preserved in case we need it again later.
+    "progress_notes": {
+        "display": "Progress Notes (from JLV VA Summaries + CITC)",
+        "source": "jlv",  # was 'cprs' — now routes to JLV
+    },
+    "health_summary_4yr": {
+        "display": "[DEFAULT] 4-Year Summary + CITC (from JLV)",
+        "source": "jlv",  # was 'cprs' — now routes to JLV
+    },
+    # Explicit JLV methods
+    "jlv_citc": {
+        "display": "Community Care (CITC) Documents Only",
+        "source": "jlv",
+    },
+    "jlv_va_summaries": {
+        "display": "VA Remote Clinical Data (4-Year) Only",
+        "source": "jlv",
+    },
+    "jlv_all": {
+        "display": "All JLV Data (CITC + VA Summaries)",
+        "source": "jlv",
+    },
+    "cprs_and_jlv": {
+        "display": "Combined CPRS Pipe + JLV (richest context)",
+        "source": "both",
+    },
+}
+DEFAULT_GUI_METHOD = "health_summary_4yr"  # Now routes to JLV (VA summaries + CITC)
+
+# ============================================================================
+# GLOBAL STATE
+# ============================================================================
+
+# JLV browser
+browser_instance = None
+context_instance = None
+jlv_page = None
+jlv_logged_in = False
+
+# JLV captured data (passive listeners)
+patToken = ""
+reqHeaders = {}
+recordsObj = {}
+summariesObj = {}
+current_patient_token = None
+
+# Patient info from JLV API
+jlv_patient_name = None
+jlv_patient_dob = None
+
+# JLV fetched data cache  {patient_token: {'citc': [...], 'va_summaries': [...]}}
+jlv_data_cache = {}
+
+# CPRS pipe data cache  {(ssn, method): text}
+cprs_data_cache = {}
+current_patient_ssn = None
+current_patient_name = None
+current_patient_last4 = None
+
+# Named pipe handles
+command_pipe_handle = None
+data_pipe_handle = None
+
+# Query history
+query_history = []
+
+# Azure OpenAI key
+api_key = None
+
+# GUI reference
+gui_instance = None
+
+# ============================================================================
+# API KEY
+# ============================================================================
+
+def unfold(file_path):
+    """Read base64-scrambled API key from file and decode it."""
+    with open(file_path, 'r', encoding='utf-8') as f:
+        scrambled = f.read().strip()
+    return base64.b64decode(scrambled).decode('utf-8')
+
+try:
+    api_key = unfold(API_KEY_FILE_PATH)
+    print("[API KEY] Loaded successfully")
+except Exception as exc:
+    print(f"[API KEY] CRITICAL: {exc}")
+    api_key = None
+
+# ============================================================================
+# LLM CALL
+# ============================================================================
+
+def Call_LLM(data, prompt, document_title=""):
+    """Call Azure OpenAI with retry logic. Returns error string prefixed with 'Error:' on failure."""
+    max_retries = 3
+    base_delay = 0.5
+    data_chars = len(data) if data else 0
+    est_tokens = data_chars // 3
+    for attempt in range(max_retries):
+        try:
+            if attempt == 0:
+                time.sleep(base_delay)
+            client = AzureOpenAI(
+                api_key=api_key,
+                api_version=API_VERSION,
+                azure_endpoint=AZURE_ENDPOINT,
+            )
+            completion = client.chat.completions.create(
+                model=LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": data},
+                ],
+            )
+            return completion.choices[0].message.content
+        except RateLimitError as e:
+            delay = base_delay * (2 ** (attempt + 1))
+            print(f"[LLM] Rate limit attempt {attempt+1}/{max_retries}, wait {delay}s")
+            if attempt + 1 >= max_retries:
+                return (f"Error: Rate limit exceeded after {max_retries} attempts\n"
+                        f"Model: {LLM_MODEL} | Data: {data_chars:,} chars (~{est_tokens:,} tokens)\n"
+                        f"Detail: {e}")
+            time.sleep(delay)
+        except APIError as e:
+            err_code = getattr(e, 'code', 'unknown')
+            err_msg = str(e)
+            # Detect context-length errors specifically
+            if 'context_length' in err_msg.lower() or 'too many tokens' in err_msg.lower():
+                return (f"Error: CONTEXT LENGTH EXCEEDED\n"
+                        f"Model: {LLM_MODEL} | Data sent: {data_chars:,} chars (~{est_tokens:,} tokens)\n"
+                        f"The data is too large for this model's context window.\n"
+                        f"Try reducing data or adding exclusions.\n"
+                        f"API detail: {err_msg}")
+            return (f"Error: API error (code: {err_code})\n"
+                    f"Model: {LLM_MODEL} | Data: {data_chars:,} chars (~{est_tokens:,} tokens)\n"
+                    f"Detail: {err_msg}")
+        except Exception as e:
+            return (f"Error: {type(e).__name__}\n"
+                    f"Model: {LLM_MODEL} | Data: {data_chars:,} chars (~{est_tokens:,} tokens)\n"
+                    f"Detail: {e}")
+    return (f"Error: All {max_retries} retry attempts failed\n"
+            f"Model: {LLM_MODEL} | Data: {data_chars:,} chars (~{est_tokens:,} tokens)")
+
+# ============================================================================
+# PROMPTS
+# ============================================================================
+
+def _substitute_prompt_template(text):
+    """Replace {{VAR}} placeholders in prompt text with current values."""
+    now = dt_module.datetime.now()
+    yr = now.year
+    replacements = {
+        '{{DATE}}': now.strftime('%B %d, %Y'),
+        '{{YEAR}}': str(yr),
+        '{{YEAR_MINUS_1}}': str(yr - 1),
+        '{{YEAR_MINUS_2}}': str(yr - 2),
+        '{{YEAR_MINUS_3}}': str(yr - 3),
+    }
+    for placeholder, value in replacements.items():
+        text = text.replace(placeholder, value)
+    return text
+
+
+def _load_system_prompt():
+    """Load system prompt from DefaultSystemPrompt.BstrBAM_AI.
+
+    Requires the file to be present (synced from network or local cache).
+    Shows an error dialog and exits if the file is missing or unparseable.
+    """
+    filepath = os.path.join(BUTTON_PROMPTS_PATH, "DefaultSystemPrompt.BstrBAM_AI")
+    try:
+        if os.path.exists(filepath):
+            with open(filepath, 'r', encoding='utf-8') as f:
+                content = f.read()
+            prompt_m = re.search(r'\[PROMPT\](.*)', content, re.DOTALL)
+            if prompt_m:
+                prompt_text = prompt_m.group(1).strip()
+                result = _substitute_prompt_template(prompt_text)
+                print(f"[PROMPT] Loaded system prompt from file ({len(result)} chars)")
+                return result
+    except Exception as e:
+        print(f"[PROMPT] Error loading system prompt file: {e}")
+    messagebox.showerror(
+        "Missing Prompt File",
+        f"DefaultSystemPrompt.BstrBAM_AI not found or invalid.\n\n"
+        f"Expected at:\n{filepath}\n\n"
+        "Ensure the network share is accessible or the file exists locally."
+    )
+    sys.exit(1)
+
+
+# Placeholder — will be set after sync runs at module level below
+DEFAULT_AI_PROMPT = None
+
+# ============================================================================
+# CPRS TEXT PARSING & FILTERING (ported from BAM_AI_Assistant)
+# ============================================================================
+
+def _match_section_header(line_stripped):
+    """Try to identify a CPRS section header in a line.
+
+    Returns (code, title) if matched, else None.
+    Two strategies:
+      1. Classic dash pattern: line starts/ends with '-', contains ' CODE -'
+      2. Fallback: derive 'CODE - Title' from CPRS_SECTIONS and check if
+         that substring appears in the line (survives HTML conversion that
+         may strip surrounding dashes)
+    """
+    # Strategy 1: dash-delimited header (original CPRS pipe format)
+    if line_stripped.startswith('-') and line_stripped.endswith('-') and len(line_stripped) > 10:
+        for code, info in CPRS_SECTIONS.items():
+            if f' {code} -' in line_stripped or f'-{code} -' in line_stripped:
+                return code, info['title']
+
+    # Strategy 2: derive marker from CPRS_SECTIONS — strip parenthetical
+    # and slash suffixes to get a stable prefix for matching.
+    # e.g. 'Surgery Rpt (OR/NON)' → 'Surgery Rpt', 'Brief Adv React/All' → 'Brief Adv React'
+    line_upper = line_stripped.upper()
+    for code, info in CPRS_SECTIONS.items():
+        title_prefix = info['title'].split('(')[0].split('/')[0].strip()
+        marker = f"{code} - {title_prefix}".upper()
+        if marker in line_upper:
+            return code, info['title']
+
+    return None
+
+
+def parse_cprs_sections(cprs_text):
+    """Parse CPRS 4-year summary into structured sections."""
+    if not cprs_text or not isinstance(cprs_text, str):
+        return []
+    sections = []
+    lines = cprs_text.split('\n')
+    current_section = None
+    current_content = []
+    for line in lines:
+        line_stripped = line.strip()
+        match = _match_section_header(line_stripped)
+        if match:
+            code, title = match
+            if current_section:
+                current_section['content'] = '\n'.join(current_content).strip()
+                sections.append(current_section)
+            current_section = {
+                'header': line_stripped,
+                'code': code,
+                'title': title,
+                'content': '',
+            }
+            current_content = []
+        elif current_section:
+            current_content.append(line)
+    if current_section:
+        current_section['content'] = '\n'.join(current_content).strip()
+        sections.append(current_section)
+    return sections
+
+
+def filter_health_summary_sections(cprs_text, sections_to_keep=None):
+    """Filter 4-year summary to clinically important sections (~50% token reduction)."""
+    if sections_to_keep is None:
+        sections_to_keep = HEALTH_SUMMARY_SECTIONS
+    all_sections = parse_cprs_sections(cprs_text)
+    if not all_sections:
+        return cprs_text
+    filtered = [s for s in all_sections if s['code'] in sections_to_keep]
+    excluded = [s for s in all_sections if s['code'] not in sections_to_keep]
+    original = len(cprs_text)
+    parts = []
+    for s in filtered:
+        parts.append(s['header'])
+        parts.append(s['content'])
+        parts.append('')
+    result = '\n'.join(parts)
+    pct = ((original - len(result)) / original * 100) if original else 0
+    print(f"[FILTER] {len(all_sections)} sections → {len(filtered)} kept ({pct:.0f}% reduction)")
+    kept_info = ', '.join(f"{s['code']}" for s in filtered)
+    print(f"[FILTER]   ✓ Sections KEPT: {kept_info}")
+    if excluded:
+        excl_info = ', '.join(f"{s['code']} ({s['title']})" for s in excluded)
+        print(f"[FILTER]   ✗ Sections EXCLUDED: {excl_info}")
+    return result
+
+
+def parse_notes_from_blob(text):
+    """Parse blob of CPRS/JLV notes into individual notes by LOCAL TITLE.
+
+    Case-insensitive: handles both CPRS 'LOCAL TITLE:' and JLV 'Local Title:'.
+    """
+    markers = list(re.finditer(r'local\s+title:', text, re.IGNORECASE))
+    if not markers:
+        return []
+    notes = []
+    for i, m in enumerate(markers):
+        start = m.start()
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        note_text = text[start:end]
+        lt = re.search(r'local\s+title:\s*(.+?)(?:\n|$)', note_text, re.IGNORECASE)
+        st = re.search(r'standard\s+title:\s*(.+?)(?:\n|$)', note_text, re.IGNORECASE)
+        notes.append({
+            'local_title': lt.group(1).strip() if lt else "Unknown",
+            'standard_title': st.group(1).strip() if st else "Unknown",
+            'content': note_text,
+        })
+    return notes
+
+
+def filter_notes_by_exclusion(notes, exclusion_words):
+    """Filter out notes whose titles match exclusion words."""
+    if not exclusion_words:
+        return notes, 0
+    filtered = []
+    excluded_titles = {}
+    for note in notes:
+        ll = note['local_title'].lower()
+        sl = note['standard_title'].lower()
+        matched_word = next((w for w in exclusion_words if w in ll or w in sl), None)
+        if matched_word:
+            key = note['local_title']
+            # Store (count, matched_word) so we don't need to re-search later
+            prev_count, _ = excluded_titles.get(key, (0, matched_word))
+            excluded_titles[key] = (prev_count + 1, matched_word)
+        else:
+            filtered.append(note)
+    excluded = sum(c for c, _ in excluded_titles.values())
+    print(f"[FILTER] {len(notes)} notes → {len(filtered)} kept, {excluded} excluded")
+    if excluded_titles:
+        for title, (count, word) in sorted(excluded_titles.items(), key=lambda x: -x[1][0]):
+            print(f"[FILTER]   ✗ Excluded '{title}' x{count} (matched '{word}')")
+    return filtered, excluded
+
+
+def reassemble_notes_to_blob(notes):
+    return '\n\n'.join(n['content'] for n in notes)
+
+
+def load_exclusion_words():
+    """Load exclusion words from file (lowercase)."""
+    if not os.path.exists(EXCLUSION_FILE_PATH):
+        return []
+    try:
+        with open(EXCLUSION_FILE_PATH, 'r', encoding='utf-8') as f:
+            return [line.strip().lower() for line in f if line.strip()]
+    except Exception:
+        return []
+
+# ============================================================================
+# WHITESPACE COMPRESSION & CITC SECTION EXTRACTION
+# ============================================================================
+
+def compress_whitespace(text):
+    """Collapse excessive whitespace from markdownify output."""
+    text = re.sub(r'[ \t]+\n', '\n', text)       # trailing spaces
+    text = re.sub(r'\n{3,}', '\n\n', text)        # 3+ newlines → 2
+    text = re.sub(r' {2,}', ' ', text)            # multiple spaces → 1
+    return text.strip()
+
+
+def extract_important_sections_markdown(html_content, document_title=""):
+    """Extract only clinically important sections from CITC HTML.
+
+    Looks for <section id="..."> tags matching ImportantSectionIDs.
+    Falls back to empty string if none found (caller uses full doc).
+    """
+    if not html_content:
+        return ""
+    try:
+        soup = BeautifulSoup(html_content, 'html.parser')
+        important_content = []
+        sections_found = []
+        for section_id in ImportantSectionIDs:
+            section = soup.find('section', id=section_id)
+            if section:
+                sections_found.append(section_id)
+                section_markdown = md(str(section))
+                # CamelCase → readable title
+                section_title = ''.join(
+                    [' ' + c if c.isupper() else c for c in section_id]).strip()
+                important_content.append(f"\n## {section_title}\n")
+                important_content.append(section_markdown)
+        if not important_content:
+            return ""
+        print(f"[CITC EXTRACT] \"{document_title}\" — "
+              f"{len(sections_found)} sections: {', '.join(sections_found)}")
+        return ''.join(important_content)
+    except Exception as e:
+        print(f"[CITC EXTRACT] Error: {e}")
+        return ""
+
+# ============================================================================
+# INTELLIGENT CHUNKING (ported from BAM_AI_Assistant)
+# ============================================================================
+
+def _detect_note_boundaries(text):
+    return [m.start() for m in re.finditer(r'LOCAL TITLE:\s*[^\n]+', text, re.IGNORECASE)]
+
+
+def _simple_chunk_split(text):
+    chunks, pos = [], 0
+    while pos < len(text):
+        end = pos + MAX_CHARS_PER_CHUNK
+        if end >= len(text):
+            chunks.append(text[pos:]); break
+        brk = text.rfind('\n\n', max(pos, end - 5000), end)
+        if brk > pos:
+            chunks.append(text[pos:brk]); pos = brk + 2
+        else:
+            brk = text.rfind('\n', max(pos, end - 5000), end)
+            if brk > pos:
+                chunks.append(text[pos:brk]); pos = brk + 1
+            else:
+                chunks.append(text[pos:end]); pos = end
+    return chunks
+
+
+def create_intelligent_chunks(text):
+    """Split large text at note boundaries when possible."""
+    if len(text) <= MAX_CHARS_PER_CHUNK:
+        return [text]
+    positions = _detect_note_boundaries(text)
+    if not positions:
+        return _simple_chunk_split(text)
+    chunks, start = [], 0
+    for pos in positions:
+        chunk = text[start:pos]
+        if len(chunk) >= MAX_CHARS_PER_CHUNK:
+            if start == pos:
+                nxt = positions[positions.index(pos)+1] if pos != positions[-1] else len(text)
+                chunks.extend(_simple_chunk_split(text[pos:nxt]))
+                start = nxt
+            else:
+                chunks.append(text[start:pos])
+                start = pos
+    if start < len(text):
+        remaining = text[start:]
+        if len(remaining) > MAX_CHARS_PER_CHUNK:
+            chunks.extend(_simple_chunk_split(remaining))
+        else:
+            chunks.append(remaining)
+    print(f"[CHUNK] {len(chunks)} chunks from {len(text)} chars")
+    return chunks
+
+# ============================================================================
+# FILE SYNC (button prompts + exclusions)
+# ============================================================================
+
+def sync_master_prompts():
+    if not os.path.exists(MASTER_PROMPTS_PATH):
+        return
+    try:
+        for fn in MASTER_FILES:
+            master = os.path.join(MASTER_PROMPTS_PATH, fn)
+            local = os.path.join(BUTTON_PROMPTS_PATH, fn)
+            if os.path.exists(master):
+                if not os.path.exists(local) or os.path.getmtime(master) > os.path.getmtime(local):
+                    shutil.copy2(master, local)
+            else:
+                if os.path.exists(local):
+                    os.remove(local)
+    except Exception as e:
+        print(f"[SYNC] Prompt sync error: {e}")
+
+
+def sync_exclusion_file():
+    if not os.path.exists(MASTER_EXCLUSION_PATH):
+        return
+    try:
+        if os.path.exists(MASTER_EXCLUSION_FILE):
+            if not os.path.exists(EXCLUSION_FILE_PATH) or \
+               os.path.getmtime(MASTER_EXCLUSION_FILE) > os.path.getmtime(EXCLUSION_FILE_PATH):
+                shutil.copy2(MASTER_EXCLUSION_FILE, EXCLUSION_FILE_PATH)
+    except Exception as e:
+        print(f"[SYNC] Exclusion sync error: {e}")
+
+# --- Run sync at module level so files are available before _load_system_prompt ---
+sync_master_prompts()
+sync_exclusion_file()
+DEFAULT_AI_PROMPT = _load_system_prompt()
+
+# ============================================================================
+# BUTTON CONFIG (ported from BAM_AI_Assistant)
+# ============================================================================
+
+class ButtonConfig:
+    """Parse .BstrBAM_AI button prompt files."""
+    def __init__(self, filepath):
+        self.filepath = filepath
+        self.button_label = ""
+        self.data_method = "health_summary_4yr"
+        self.prompt = ""
+        self._parse()
+
+    def _parse(self):
+        try:
+            with open(self.filepath, 'r', encoding='utf-8') as f:
+                content = f.read()
+            meta = re.search(r'\[METADATA\](.*?)\[PROMPT\]', content, re.DOTALL)
+            prompt_m = re.search(r'\[PROMPT\](.*)', content, re.DOTALL)
+            if meta:
+                lbl = re.search(r'ButtonLabel\s*=\s*(.+)', meta.group(1))
+                if lbl:
+                    self.button_label = lbl.group(1).strip()
+                dm = re.search(r'DataMethod\s*=\s*(.+)', meta.group(1))
+                if dm:
+                    m = dm.group(1).strip()
+                    self.data_method = m if m in DATA_METHODS else "health_summary_4yr"
+                else:
+                    # backward compat
+                    dt = re.search(r'DataType\s*=\s*(.+)', meta.group(1))
+                    if dt and dt.group(1).strip() == "current_note":
+                        self.data_method = "current_note"
+            if prompt_m:
+                self.prompt = prompt_m.group(1).strip()
+        except Exception as e:
+            print(f"[CONFIG] Error parsing {self.filepath}: {e}")
+
+
+def load_button_configs():
+    configs = []
+    if not os.path.exists(BUTTON_PROMPTS_PATH):
+        return configs
+    for fn in os.listdir(BUTTON_PROMPTS_PATH):
+        if fn.endswith('.BstrBAM_AI'):
+            try:
+                c = ButtonConfig(os.path.join(BUTTON_PROMPTS_PATH, fn))
+                if c.button_label:
+                    configs.append(c)
+            except Exception:
+                pass
+    return configs
+
+# ============================================================================
+# NAMED PIPES (CPRS ↔ AHK)  — ported from BAM_AI_Assistant
+# ============================================================================
+
+def create_pipes():
+    global command_pipe_handle, data_pipe_handle
+    try:
+        print("[PIPES] Creating command pipe (BAM→AHK)…")
+        command_pipe_handle = win32pipe.CreateNamedPipe(
+            COMMAND_PIPE_NAME,
+            win32pipe.PIPE_ACCESS_OUTBOUND,
+            win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_WAIT,
+            1, 262144, 262144, 0, None,
+        )
+        print(f"[PIPES] ✓ Command pipe created: {COMMAND_PIPE_NAME}")
+
+        print("[PIPES] Creating data pipe (AHK→BAM)…")
+        data_pipe_handle = win32pipe.CreateNamedPipe(
+            DATA_PIPE_NAME,
+            win32pipe.PIPE_ACCESS_INBOUND,
+            win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
+            1, 10485760, 10485760, 0, None,
+        )
+        print(f"[PIPES] ✓ Data pipe created: {DATA_PIPE_NAME}")
+
+        print("[PIPES] Waiting for AHK to connect…")
+        win32pipe.ConnectNamedPipe(command_pipe_handle, None)
+        print("[PIPES] ✓ AHK connected to command pipe")
+        win32pipe.ConnectNamedPipe(data_pipe_handle, None)
+        print("[PIPES] ✓ AHK connected to data pipe")
+        print("[PIPES] ✓ Both pipes connected — ready for communication")
+        return True
+    except Exception as e:
+        print(f"[PIPES] ✗ Error: {e}")
+        return False
+
+
+def send_command_to_ahk(cmd_dict):
+    global command_pipe_handle
+    try:
+        win32file.WriteFile(command_pipe_handle, json.dumps(cmd_dict).encode('utf-8'))
+        print(f"[PIPE CMD] Sent: {cmd_dict.get('command')}")
+        return True
+    except Exception as e:
+        print(f"[PIPE CMD] ✗ {e}")
+        return False
+
+
+def read_data_from_ahk():
+    global data_pipe_handle
+    try:
+        _, data = win32file.ReadFile(data_pipe_handle, 52428800)
+        if data:
+            return json.loads(data.decode('utf-8'))
+    except Exception as e:
+        print(f"[PIPE DATA] {e}")
+    return None
+
+
+def data_listener_thread(callback):
+    print("[PIPE LISTENER] Thread started — listening for AHK responses")
+    while True:
+        resp = read_data_from_ahk()
+        if resp:
+            try:
+                callback(resp)
+            except Exception as e:
+                print(f"[PIPE LISTENER] ✗ {e}"); traceback.print_exc()
+        else:
+            time.sleep(0.1)
+
+# ============================================================================
+# JLV NETWORK INTERCEPTORS (passive — capture tokens/headers, no auto-fetch)
+# ============================================================================
+
+async def intercept_dodvler(res: Response, browserContext: BrowserContext):
+    """Capture CITC document list metadata + patToken + headers."""
+    if "patientDODVLERDocuments/list" not in res.url:
+        return
+    global recordsObj, patToken, reqHeaders
+    try:
+        new_token = res.request.post_data_json.get("patToken")
+        recordsObj = await res.json()
+        patToken = new_token
+        reqHeaders = res.request.headers
+        count = len(recordsObj.get('models', []))
+        print(f"[JLV LISTENER] ✓ DODVLER intercepted — {count} CITC records, token …{patToken[-12:]}")
+        if gui_instance:
+            gui_instance.root.after(0, lambda: gui_instance._update_jlv_status(
+                f"CITC: {count} docs available"))
+    except Exception as e:
+        print(f"[JLV LISTENER] ✗ DODVLER intercept error: {e}")
+
+
+async def intercept_health_summaries(res: Response, browserContext: BrowserContext):
+    """Capture VA health summary list metadata + patToken + headers."""
+    if "patientHealthSummaries/list" not in res.url:
+        return
+    global summariesObj, patToken, reqHeaders, current_patient_token, jlv_data_cache
+    try:
+        new_token = res.request.post_data_json.get("patToken")
+
+        # Patient change detection
+        SENTINELS = {"PATIENT_SYNC_MISMATCH", "CPRS_CLOSED", "FRESH_SESSION"}
+        old_is_sentinel = current_patient_token and any(
+            current_patient_token.startswith(s) for s in SENTINELS)
+        if (current_patient_token and new_token != current_patient_token
+                and not old_is_sentinel):
+            print("[JLV LISTENER] Patient changed — clearing JLV data cache")
+            jlv_data_cache.clear()
+            if gui_instance:
+                gui_instance._cached_citc = None
+                gui_instance._cached_va_summaries = None
+
+        summariesObj = await res.json()
+        patToken = new_token
+        current_patient_token = new_token
+        reqHeaders = res.request.headers
+        count = len(summariesObj.get('models', []))
+        print(f"[JLV LISTENER] ✓ Health Summaries intercepted — {count} summaries, token …{patToken[-12:]}")
+        if gui_instance:
+            gui_instance.root.after(0, lambda: gui_instance._update_jlv_status(
+                f"VA Summaries: {count} available"))
+    except Exception as e:
+        print(f"[JLV LISTENER] ✗ Health Summaries intercept error: {e}")
+
+
+async def intercept_patient_select(res: Response, browserContext: BrowserContext):
+    """Capture patient name/DOB and handle sensitive-patient popup."""
+    if res.url != "https://jlv.med.va.gov/JLV/patientSelect/select":
+        return
+    global jlv_patient_name, jlv_patient_dob
+    try:
+        rj = await res.json()
+        jlv_patient_name = rj.get('patientName', 'Unknown')
+        jlv_patient_dob = rj.get('dob') or rj.get('dateOfBirth')
+        print(f"[JLV LISTENER] ✓ Patient selected: {jlv_patient_name}")
+        if gui_instance:
+            gui_instance.root.after(0, lambda: gui_instance._update_jlv_patient(jlv_patient_name))
+        # Handle sensitive patient popup
+        if rj.get("isSensitive"):
+            print("[JLV LISTENER] Patient is SENSITIVE — handling popup…")
+            pages = browserContext.pages
+            if pages:
+                await asyncio.sleep(1.0)
+                await _handle_sensitive_popup(pages[0])
+    except Exception as e:
+        print(f"[JLV LISTENER] ✗ Patient select error: {e}")
+
+
+async def _handle_sensitive_popup(page):
+    """Auto-click Yes on sensitive-patient popup."""
+    try:
+        frame_loc = page.locator("iframe[name=\"view\"]")
+        if await frame_loc.count() > 0:
+            frame = frame_loc.content_frame
+            if frame:
+                btn = frame.get_by_role("button", name="Yes")
+                if await btn.count() > 0 and await btn.is_visible():
+                    await btn.click()
+                    await page.wait_for_timeout(1000)
+                    print("[JLV] ✓ Sensitive patient — clicked Yes")
+                    return
+        btn_main = page.get_by_role("button", name="Yes")
+        if await btn_main.count() > 0 and await btn_main.is_visible():
+            await btn_main.click()
+            await page.wait_for_timeout(1000)
+            print("[JLV] ✓ Sensitive patient (main page) — clicked Yes")
+    except Exception as e:
+        print(f"[JLV] ✗ Sensitive popup error: {e}")
+
+# ============================================================================
+# JLV LOGIN (ported from BOOSTER_AI_Module)
+# ============================================================================
+
+async def login_to_jlv(page, max_retries=3):
+    from playwright.async_api import TimeoutError as PWTimeout, Error as PWError
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(f"[LOGIN] Attempt {attempt}/{max_retries}: Navigating to JLV…")
+            if gui_instance:
+                gui_instance.root.after(0, lambda a=attempt: gui_instance.set_status(
+                    "processing", f"JLV Login ({a}/{max_retries})…"))
+            await page.goto(
+                "https://jlv.med.va.gov/JLV/authenticate/disclaimer",
+                wait_until="domcontentloaded", timeout=30000)
+            btn = page.get_by_role("button", name="Sign in with Windows")
+            if await btn.count() > 0:
+                print(f"[LOGIN] Clicking 'Sign in with Windows'…")
+                await btn.click(timeout=15000)
+                await page.wait_for_load_state("networkidle", timeout=30000)
+            print(f"[LOGIN] Clicking 'I Accept'…")
+            async with page.expect_navigation(timeout=30000):
+                await page.get_by_role("button", name="I Accept").click(timeout=15000)
+            await asyncio.sleep(1)
+            if "authenticate" not in page.url and "disclaimer" not in page.url:
+                print(f"[LOGIN] ✓ Login successful on attempt {attempt}")
+                return True
+            raise Exception("Still on login page after clicking I Accept")
+        except (PWTimeout, PWError, Exception) as e:
+            print(f"[LOGIN] ✗ Attempt {attempt} failed: {e}")
+            if attempt < max_retries:
+                delay = 5 * attempt
+                print(f"[LOGIN] Retrying in {delay}s…")
+                await asyncio.sleep(delay)
+            else:
+                print(f"[LOGIN] ✗ All {max_retries} attempts failed")
+                return False
+    return False
+
+# ============================================================================
+# JLV BROWSER LAUNCH + LISTENER REGISTRATION
+# ============================================================================
+
+async def launch_jlv_browser():
+    """Launch Edge, log in to JLV, register passive listeners."""
+    global browser_instance, context_instance, jlv_page, jlv_logged_in
+    try:
+        print("\n" + "="*70)
+        print("[JLV] Starting JLV browser session…")
+        print(f"[JLV] Edge profile: {BAM_EDGE_PROFILE_DIR}")
+        print(f"[JLV] Headless: {Headless}")
+        browser_start = time.time()
+
+        pw = await async_playwright().start()
+        context_instance = await pw.chromium.launch_persistent_context(
+            BAM_EDGE_PROFILE_DIR,
+            headless=Headless,
+            channel="msedge",
+            args=["--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        browser_instance = context_instance
+        jlv_page = context_instance.pages[0] if context_instance.pages else await context_instance.new_page()
+        print(f"[JLV] ✓ Browser launched ({time.time()-browser_start:.1f}s)")
+
+        print("[JLV] Starting JLV login with retry…")
+        login_start = time.time()
+        ok = await login_to_jlv(jlv_page)
+        if not ok:
+            print("[JLV] ✗ Login failed after all retries")
+            if gui_instance:
+                gui_instance.root.after(0, lambda: gui_instance.set_status("idle", "JLV Login Failed"))
+            return False
+        print(f"[JLV] ✓ Login successful ({time.time()-login_start:.1f}s)")
+
+        # Register passive listeners
+        print("[JLV] Registering network listeners…")
+        jlv_page.on('response', lambda r: intercept_dodvler(r, browserContext=context_instance))
+        print("[JLV]   ✓ DODVLER (CITC) listener registered")
+        jlv_page.on('response', lambda r: intercept_health_summaries(r, browserContext=context_instance))
+        print("[JLV]   ✓ Health Summaries listener registered")
+        jlv_page.on('response', lambda r: intercept_patient_select(r, browserContext=context_instance))
+        print("[JLV]   ✓ Patient Select listener registered")
+        jlv_logged_in = True
+        total = time.time() - browser_start
+        print(f"[JLV] ✓ JLV session ready — total startup: {total:.1f}s")
+        print("="*70 + "\n")
+        if gui_instance:
+            gui_instance.root.after(0, lambda: gui_instance.set_status(
+                "idle", "● Ready  |  JLV Connected"))
+        return True
+    except Exception as e:
+        print(f"[JLV] ✗ Launch error: {e}")
+        traceback.print_exc()
+        if gui_instance:
+            gui_instance.root.after(0, lambda: gui_instance.set_status("idle", f"JLV Error: {e}"))
+        return False
+
+# ============================================================================
+# ON-DEMAND JLV DATA FETCH
+# ============================================================================
+
+async def fetch_citc_records():
+    """Fetch all CITC record content on-demand using captured patToken/headers."""
+    global context_instance, recordsObj, patToken, reqHeaders
+    if not patToken or not recordsObj.get('models'):
+        print("[FETCH] No CITC data available (patToken or recordsObj missing)")
+        return []
+    models = recordsObj['models']
+    n = min(len(models), Max_CITC_Records)
+    print(f"[FETCH] CITC: Fetching up to {n} of {len(models)} records…")
+    citc_start = time.time()
+    results = []
+    for i in range(n):
+        rec = await _fetch_single_record(context_instance, i)
+        if rec:
+            results.append(rec)
+    citc_elapsed = time.time() - citc_start
+    total_chars = sum(len(r.get('content', '')) for r in results)
+    print(f"[FETCH] ✓ CITC: {len(results)} records fetched in {citc_elapsed:.1f}s ({total_chars:,} chars)")
+    return results
+
+
+async def _fetch_single_record(ctx, index):
+    """Fetch a single CITC document (ported from BOOSTER_AI_Module.fetch_record)."""
+    try:
+        model = recordsObj["models"][index]
+        title = model["noteTitle"]
+        content_type = model["contentType"]
+
+        # Skip excluded titles
+        title_lower = title.lower()
+        for kw in skip_keywords:
+            if kw.lower() in title_lower:
+                return None
+
+        # Skip non-text content
+        if "text" not in content_type.lower():
+            return None
+
+        url = (
+            f"https://jlv.med.va.gov/JLV/patientDODVLERDocuments"
+            f"?patToken={patToken}"
+            f"&recToken={model['recordDetailsToken']}"
+            f"&sourceDomain=&auditText=&alwaysDownload=&checkForAlert=true"
+            f"&isAttachment=&noteIndex="
+        )
+        resp = await ctx.request.get(url, headers=reqHeaders,
+                                     ignore_https_errors=True, timeout=120000)
+        html = await resp.text()
+        soup = BeautifulSoup(html, 'html.parser')
+        body = soup.find("body")
+        return {
+            "index": index,
+            "date": model.get("noteDate", ""),
+            "title": title,
+            "site": model.get("site", {}).get("moniker", "Unknown"),
+            "content": str(body) if body else "",
+            "content_type": content_type,
+        }
+    except Exception as e:
+        print(f"[FETCH] CITC record {index} error: {e}")
+        return None
+
+
+async def fetch_va_summaries():
+    """Fetch VA Remote Clinical Data (4y) summary on-demand.
+
+    Matches original BOOSTER_AI_Module behavior: searches summariesObj['models']
+    for the single 'Remote Clinical Data (4y)' entry and fetches only that one.
+    That one summary may return data from multiple VA sites (National endpoint).
+    """
+    global context_instance, summariesObj, patToken, reqHeaders
+    if not patToken or not summariesObj.get('models'):
+        print("[FETCH] No VA summary data available (patToken or summariesObj missing)")
+        return []
+
+    # Find the "Remote Clinical Data (4y)" entry — same as original BOOSTER_AI_Module
+    target_index = -1
+    for i, summary in enumerate(summariesObj["models"]):
+        if "remote clinical data (4y)" in summary["name"].lower():
+            target_index = i
+            print(f"[FETCH] ✓ Found 'Remote Clinical Data (4y)' at index {i} of {len(summariesObj['models'])} models")
+            break
+
+    if target_index == -1:
+        print(f"[FETCH] ✗ 'Remote Clinical Data (4y)' not found in {len(summariesObj['models'])} summary models")
+        return []
+
+    va_start = time.time()
+    all_site_data = []
+    model = summariesObj['models'][target_index]
+    try:
+        name = model["name"]
+        locale = model["locale"]
+        site = model["location"]
+        url = ("https://jlv.med.va.gov/JLV/patientHealthSummaries/detailsMultiple"
+               if locale == "National"
+               else "https://jlv.med.va.gov/JLV/patientHealthSummaries/details")
+        form_data = {
+            "patToken": patToken,
+            "recToken": [model["recordDetailsToken"]],
+            "includeVAData": "true",
+            "includeDODData": "true",
+            "endDate": dt_module.datetime.now().strftime("%d/%m/%Y"),
+        }
+        headers = {
+            "accept": "application/json, text/plain, */*",
+            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "cookie": reqHeaders.get("cookie"),
+            "origin": "https://jlv.med.va.gov",
+            "x-csrf-token": reqHeaders.get("x-csrf-token"),
+            "x-dtpc": reqHeaders.get("x-dtpc"),
+            "x-dtreferer": "https://jlv.med.va.gov/JLV/app/index",
+            "user-agent": reqHeaders.get("user-agent"),
+        }
+        print(f"[FETCH] VA Summaries: Fetching '{name}' ({locale}) from {site}…")
+        resp = await context_instance.request.post(
+            url, form=form_data, ignore_https_errors=True, headers=headers)
+        rj = await resp.json()
+        if locale == "National":
+            for item in rj:
+                all_site_data.append({
+                    'site': item['location'],
+                    'content': BeautifulSoup(item['reportText'], 'html.parser').get_text(separator='\n'),
+                })
+        else:
+            all_site_data.append({
+                'site': site,
+                'content': BeautifulSoup(rj['reportText'], 'html.parser').get_text(separator='\n'),
+            })
+    except Exception as e:
+        print(f"[FETCH] ✗ VA summary fetch error: {e}")
+    va_elapsed = time.time() - va_start
+    total_chars = sum(len(s['content']) for s in all_site_data)
+    print(f"[FETCH] ✓ VA Summaries: {len(all_site_data)} sites in {va_elapsed:.1f}s ({total_chars:,} chars)")
+    return all_site_data
+
+
+def _citc_records_to_text(records, exclusion_words=None):
+    """Convert CITC records to text — extracts only important sections.
+
+    Uses extract_important_sections_markdown to pull only clinically relevant
+    sections from CITC HTML. Falls back to full-doc text if extraction
+    yields < 100 chars.
+    """
+    parts = []
+    for rec in records:
+        if not rec or not rec.get('content'):
+            continue
+        title = rec.get('title', '')
+        # Apply exclusion filter on titles
+        if exclusion_words and any(w in title.lower() for w in exclusion_words):
+            matched = next((w for w in exclusion_words if w in title.lower()), '?')
+            print(f"[FILTER] CITC excluded: '{title}' (matched '{matched}')")
+            continue
+        # Try important-section extraction first
+        extracted = extract_important_sections_markdown(rec['content'], title)
+        if extracted and len(extracted.strip()) > 100:
+            text = extracted
+        else:
+            # Fallback: full doc as plain text
+            try:
+                soup = BeautifulSoup(rec['content'], 'html.parser')
+                text = soup.get_text(separator=' ', strip=True)
+            except Exception:
+                text = rec['content']
+        text = compress_whitespace(text)
+        parts.append(f"--- {rec.get('date','')} | {title} | {rec.get('site','')} ---\n{text}")
+    return '\n\n'.join(parts)
+
+
+def _va_summaries_to_text(site_data_list, sections_to_keep=None, exclusion_words=None):
+    """Convert VA summary site data to filtered text.
+
+    Per-site pipeline:
+      1. Section filter (keep only sections_to_keep codes)
+      2. Note exclusion on PN section only (parse LOCAL TITLE notes,
+         filter by exclusion_words, reassemble) — preserves non-note
+         sections like RXOP that would be lost by blob-level parsing.
+    """
+    parts = []
+    for sd in site_data_list:
+        content = sd['content']
+        if sections_to_keep:
+            pre = len(content)
+            content = filter_health_summary_sections(content, sections_to_keep)
+            print(f"[FILTER] VA site '{sd['site']}': {pre:,} → {len(content):,} chars")
+
+        # Per-site note exclusion: apply only to the PN section so that
+        # non-note sections (RXOP, IP, CH, etc.) are never dropped.
+        if exclusion_words:
+            site_sections = parse_cprs_sections(content)
+            pn_sections = [s for s in site_sections if s['code'] == 'PN']
+            if pn_sections:
+                pn_content = pn_sections[0]['content']
+                notes = parse_notes_from_blob(pn_content)
+                if notes:
+                    filtered_notes, excluded = filter_notes_by_exclusion(notes, exclusion_words)
+                    new_pn = reassemble_notes_to_blob(filtered_notes)
+                    print(f"[FILTER] VA site '{sd['site']}' PN: {len(notes)} notes → {len(filtered_notes)} kept, {excluded} excluded")
+                    # Rebuild content: replace the PN section content
+                    rebuilt = []
+                    for s in site_sections:
+                        rebuilt.append(s['header'])
+                        if s['code'] == 'PN':
+                            rebuilt.append(new_pn)
+                        else:
+                            rebuilt.append(s['content'])
+                        rebuilt.append('')
+                    content = '\n'.join(rebuilt)
+
+        content = compress_whitespace(content)
+        parts.append(f"## {sd['site']}\n{content}")
+    return '\n\n'.join(parts)
+
+# ============================================================================
+# PATIENT MATCHING (ported from BOOSTER_AI_Module)
+# ============================================================================
+
+def patients_match(cprs_name, jlv_name):
+    if not jlv_name or not cprs_name:
+        return False
+    def last(n):
+        return re.sub(r'[^A-Z]', '', (n.split(',')[0] if ',' in n else n.split()[0]).upper())
+    return last(cprs_name) == last(jlv_name)
+
+# ============================================================================
+# FREE-TEXT SEARCH ACROSS CPRS + JLV
+# ============================================================================
+
+def _find_matches(content, pattern, is_phrase, source_type, source_title, metadata):
+    """Find all matches of pattern in content with context."""
+    content_lower = content.lower()
+    if is_phrase:
+        rx = re.compile(rf'\S*?{re.escape(pattern)}\S*?', re.IGNORECASE)
+    else:
+        rx = re.compile(re.escape(pattern), re.IGNORECASE)
+    hits = list(rx.finditer(content))
+    if not hits:
+        return []
+    positions = [{'start': m.start(), 'end': m.end(), 'matched': m.group()} for m in hits]
+    first = positions[0]
+    ctx = 200
+    s = max(0, first['start'] - ctx)
+    e = min(len(content), first['end'] + ctx)
+    snippet = re.sub(r'\s+', ' ', content[s:e]).strip()
+    highlighted = rx.sub(lambda m: f"**{m.group()}**", snippet)
+    return [{
+        'source_type': source_type,
+        'source_title': source_title,
+        'snippet': snippet,
+        'highlighted_snippet': highlighted,
+        'char_start': s,
+        'char_end': e,
+        'match_count': len(positions),
+        'metadata': metadata,
+        'full_content': content,
+    }]
+
+
+def perform_search(search_text, cprs_data=None, citc_records=None, va_summaries=None):
+    """Search across all available data sources."""
+    results = []
+    is_phrase = ' ' in search_text.strip()
+    pattern = search_text.strip()
+
+    # Search CPRS data
+    if cprs_data:
+        sections = parse_cprs_sections(cprs_data)
+        for sec in sections:
+            if not sec['content'] or len(sec['content'].strip()) < 10:
+                continue
+            # For progress notes, search individual notes
+            if sec['code'] == 'PN':
+                notes = parse_notes_from_blob(sec['content'])
+                for ni, note in enumerate(notes):
+                    r = _find_matches(
+                        note['content'], pattern, is_phrase,
+                        "CPRS", f"{note['local_title']}",
+                        {'section_code': 'PN', 'date': '', 'note_index': ni,
+                         'local_title': note['local_title'],
+                         'individual_note': True})
+                    results.extend(r)
+                continue
+            r = _find_matches(
+                sec['content'], pattern, is_phrase,
+                "CPRS", f"{sec['code']} - {sec['title']}",
+                {'section_code': sec['code'], 'section_title': sec['title']})
+            results.extend(r)
+
+    # Search CITC records
+    if citc_records:
+        for rec in citc_records:
+            if not rec or not rec.get('content'):
+                continue
+            try:
+                soup = BeautifulSoup(rec['content'], 'html.parser')
+                clean = soup.get_text(separator=' ', strip=True)
+            except Exception:
+                clean = rec['content']
+            r = _find_matches(
+                clean, pattern, is_phrase,
+                "CITC", f"{rec.get('title','')} ({rec.get('date','')})",
+                {'date': rec.get('date',''), 'title': rec.get('title',''),
+                 'site': rec.get('site','')})
+            results.extend(r)
+
+    # Search VA summaries
+    if va_summaries:
+        for sd in va_summaries:
+            r = _find_matches(
+                sd['content'], pattern, is_phrase,
+                "VA Summary", f"VA Summary — {sd['site']}",
+                {'site': sd['site'], 'date': ''})
+            results.extend(r)
+
+    # Sort by date descending
+    def _sort_key(item):
+        ds = item.get('metadata', {}).get('date', '')
+        try:
+            return -int(dateutil_parser.parse(ds).strftime('%Y%m%d'))
+        except Exception:
+            return 0
+    results.sort(key=_sort_key)
+    return results
+
+# ============================================================================
+# GUI — BAM_AI_Assistant layout with JLV status + search
+# ============================================================================
+
+class BAMOnDemandGUI:
+    def __init__(self):
+        global gui_instance
+        gui_instance = self
+
+        self.root = tk.Tk()
+        self.root.title("BAM On-Demand: AI + JLV")
+        self.root.geometry("340x780")
+
+        self.status = "idle"
+        self.button_configs = []
+        self.pending_requests = {}
+        self.result_window = None
+        self._history_window = None
+        self._jlv_status_text = "JLV: Launching…"
+        self._jlv_patient_text = ""
+
+        # Cached JLV fetch results for search
+        self._cached_citc = None
+        self._cached_va_summaries = None
+        self._last_cprs_data = None
+
+        self.button_configs = load_button_configs()
+        self._build_gui()
+
+        self.set_status("processing", "Initializing…")
+
+        # Named pipes in background
+        threading.Thread(target=self._init_pipes, daemon=True).start()
+
+        # Async event loop for JLV browser
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self._run_loop, daemon=True).start()
+
+    # ---- GUI build ----
+
+    def _build_gui(self):
+        # Status bar
+        self.status_frame = tk.Frame(self.root, bg="#4A90E2", height=30)
+        self.status_frame.pack(fill=tk.X, padx=5, pady=5)
+        self.status_frame.pack_propagate(False)
+        self.status_label = tk.Label(self.status_frame, text="Ready!",
+                                     bg="#4A90E2", fg="white",
+                                     font=("Arial", 10, "bold"))
+        self.status_label.pack(pady=5)
+
+        # JLV status
+        self.jlv_frame = tk.Frame(self.root, bg="#E8F5E9", height=22)
+        self.jlv_frame.pack(fill=tk.X, padx=5)
+        self.jlv_frame.pack_propagate(False)
+        self.jlv_label = tk.Label(self.jlv_frame, text="JLV: Launching…",
+                                  bg="#E8F5E9", fg="#2E7D32",
+                                  font=("Arial", 8))
+        self.jlv_label.pack(pady=2)
+
+        ttk.Separator(self.root, orient='horizontal').pack(fill=tk.X, padx=5, pady=4)
+
+        # --- Ask AI ---
+        ask_frame = tk.Frame(self.root)
+        ask_frame.pack(fill=tk.X, padx=10, pady=3)
+        tk.Label(ask_frame, text="Ask AI About Patient:",
+                 font=("Arial", 9, "bold")).pack(anchor=tk.W)
+        tk.Label(ask_frame, text="(Uses 4-Year Health Summary by default)",
+                 font=("Arial", 7), fg="gray").pack(anchor=tk.W)
+        self.question_text = scrolledtext.ScrolledText(ask_frame, height=3,
+                                                       wrap=tk.WORD, font=("Arial", 9))
+        self.question_text.pack(fill=tk.X, pady=3)
+        self.question_text.bind("<Return>", self._on_ask_key)
+        self.question_text.bind("<KP_Enter>", self._on_ask_key)
+        self.ask_btn = tk.Button(ask_frame, text="Ask", command=self._on_ask,
+                                 bg="#4CAF50", fg="white",
+                                 font=("Arial", 9, "bold"))
+        self.ask_btn.pack(anchor=tk.W)
+
+        ttk.Separator(self.root, orient='horizontal').pack(fill=tk.X, padx=5, pady=4)
+
+        # --- Free-text search ---
+        search_frame = tk.Frame(self.root)
+        search_frame.pack(fill=tk.X, padx=10, pady=3)
+        tk.Label(search_frame, text="Text Search (no AI):",
+                 font=("Arial", 9, "bold")).pack(anchor=tk.W)
+        self.search_entry = tk.Entry(search_frame, font=("Arial", 9))
+        self.search_entry.pack(fill=tk.X, pady=3)
+        self.search_entry.bind("<Return>", lambda e: self._on_search())
+        self.search_btn = tk.Button(search_frame, text="Search",
+                                    command=self._on_search,
+                                    bg="#FF9800", fg="white",
+                                    font=("Arial", 9, "bold"))
+        self.search_btn.pack(anchor=tk.W)
+
+        ttk.Separator(self.root, orient='horizontal').pack(fill=tk.X, padx=5, pady=6)
+
+        # --- Quick actions ---
+        tk.Label(self.root, text="Quick Actions:",
+                 font=("Arial", 9, "bold")).pack(anchor=tk.W, padx=10)
+
+        canvas = tk.Canvas(self.root, highlightthickness=0)
+        sb = ttk.Scrollbar(self.root, orient="vertical", command=canvas.yview)
+        self.btn_frame = tk.Frame(canvas)
+        canvas.create_window((0, 0), window=self.btn_frame, anchor="nw", width=310)
+        self.btn_frame.bind("<Configure>",
+                            lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=3)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        for cfg in self.button_configs:
+            b = tk.Button(self.btn_frame, text=cfg.button_label,
+                          command=lambda c=cfg: self._on_button(c),
+                          bg="#2196F3", fg="white", font=("Arial", 9),
+                          wraplength=210, justify=tk.CENTER, pady=8, width=28)
+            b.pack(pady=3, anchor=tk.W)
+
+        # Links
+        lf = tk.Frame(self.btn_frame)
+        lf.pack(fill=tk.X, pady=15)
+        for text, cmd in [("History", self._show_history),
+                          ("Exclusions", self._show_exclusion_editor)]:
+            lbl = tk.Label(lf, text=text, fg="blue", cursor="hand2",
+                           font=("Arial", 8, "underline"))
+            lbl.pack(side=tk.LEFT, padx=3)
+            lbl.bind("<Button-1>", lambda e, c=cmd: c())
+            tk.Label(lf, text="|", font=("Arial", 8)).pack(side=tk.LEFT, padx=2)
+
+    # ---- Status helpers ----
+
+    def set_status(self, status, text=None):
+        self.status = status
+        colours = {"idle": "#4A90E2", "processing": "#FF5722", "result_ready": "#FFA726"}
+        bg = colours.get(status, "#4A90E2")
+        self.status_frame.config(bg=bg)
+        self.status_label.config(bg=bg, text=text or {"idle": "Ready!", "processing": "Working…", "result_ready": "Done!"}.get(status, ""))
+
+    def _update_jlv_status(self, text):
+        self._jlv_status_text = text
+        combined = text
+        if self._jlv_patient_text:
+            combined = f"{self._jlv_patient_text}  |  {text}"
+        self.jlv_label.config(text=combined)
+
+    def _update_jlv_patient(self, name):
+        self._jlv_patient_text = f"Patient: {name}"
+        combined = self._jlv_patient_text
+        if self._jlv_status_text:
+            combined += f"  |  {self._jlv_status_text}"
+        self.jlv_label.config(text=combined)
+
+    def _disable_controls(self):
+        self.ask_btn.config(state=tk.DISABLED)
+        self.search_btn.config(state=tk.DISABLED)
+        for w in self.btn_frame.winfo_children():
+            if isinstance(w, tk.Button):
+                w.config(state=tk.DISABLED)
+
+    def _enable_controls(self):
+        self.ask_btn.config(state=tk.NORMAL)
+        self.search_btn.config(state=tk.NORMAL)
+        for w in self.btn_frame.winfo_children():
+            if isinstance(w, tk.Button):
+                w.config(state=tk.NORMAL)
+
+    # ---- Pipe init ----
+
+    def _init_pipes(self):
+        if create_pipes():
+            threading.Thread(target=data_listener_thread,
+                             args=(self._on_pipe_data,), daemon=True).start()
+
+    # ---- Async loop ----
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_until_complete(launch_jlv_browser())
+        self.loop.run_forever()
+
+    # ---- Ask / Button handlers ----
+
+    def _on_ask_key(self, event=None):
+        """Handle Enter key in question box — submit and suppress newline."""
+        self._on_ask()
+        return "break"  # prevent newline insertion in ScrolledText
+
+    def _on_ask(self):
+        if self.status == "processing":
+            return
+        q = self.question_text.get("1.0", tk.END).strip()
+        if not q:
+            messagebox.showwarning("No Question", "Please enter a question first")
+            return
+        self._process_query(q, None, DEFAULT_GUI_METHOD)
+
+    def _on_button(self, cfg):
+        self._process_query(cfg.prompt, cfg.button_label, cfg.data_method)
+
+    def _process_query(self, prompt, button_name, data_method):
+        if self.status == "processing":
+            messagebox.showinfo("Busy", "Please wait for the current request")
+            return
+        self.set_status("processing", "Working…")
+        self._disable_controls()
+
+        source = DATA_METHODS.get(data_method, {}).get('source', 'cprs')
+        print(f"\n[QUERY] {'='*50}")
+        print(f"[QUERY] Button: {button_name or 'Ask AI'}")
+        print(f"[QUERY] Method: {data_method} (source: {source})")
+        print(f"[QUERY] Prompt: {prompt[:200]}{'…' if len(prompt) > 200 else ''}")
+        print(f"[QUERY] {'='*50}")
+
+        if source in ('cprs', 'both'):
+            # Need CPRS data — request from AHK
+            rid = str(uuid.uuid4())
+            self.pending_requests[rid] = {
+                'type': 'patient_check',
+                'callback': lambda pd: self._on_patient_checked(
+                    pd, prompt, button_name, data_method),
+                'timestamp': time.time(),
+            }
+            send_command_to_ahk({'command': 'get_patient_info', 'request_id': rid})
+            threading.Timer(15.0, lambda: self._timeout(rid)).start()
+        else:
+            # JLV only — go straight to JLV fetch
+            threading.Thread(target=self._fetch_jlv_and_ask,
+                             args=(prompt, button_name, data_method, None),
+                             daemon=True).start()
+
+    def _on_patient_checked(self, patient_data, prompt, button_name, data_method):
+        global current_patient_ssn, current_patient_name, current_patient_last4
+        ssn = patient_data.get('ssn')
+        name = patient_data.get('name')
+        last4 = patient_data.get('last4')
+
+        source = DATA_METHODS.get(data_method, {}).get('source', 'cprs')
+        cprs_method = data_method if source in ('cprs', 'both') else 'health_summary_4yr'
+        cache_key = (ssn, cprs_method)
+
+        need_fetch = (
+            cprs_method == "current_note"
+            or ssn != current_patient_ssn
+            or cache_key not in cprs_data_cache
+        )
+
+        current_patient_ssn = ssn
+        current_patient_name = name
+        current_patient_last4 = last4
+
+        if need_fetch and source in ('cprs', 'both'):
+            self.set_status("processing", "Getting CPRS Data…")
+            rid = str(uuid.uuid4())
+            self.pending_requests[rid] = {
+                'type': 'data_fetch',
+                'callback': lambda md: self._on_cprs_data(
+                    md, prompt, button_name, data_method, cache_key),
+                'timestamp': time.time(),
+            }
+            send_command_to_ahk({'command': 'fetch_data',
+                                 'data_method': cprs_method,
+                                 'request_id': rid})
+            timeout = 15.0 if cprs_method == "current_note" else 45.0
+            threading.Timer(timeout, lambda: self._timeout(rid)).start()
+        else:
+            cprs_text = cprs_data_cache.get(cache_key, '')
+            if source == 'both':
+                # Also need JLV
+                threading.Thread(target=self._fetch_jlv_and_ask,
+                                 args=(prompt, button_name, data_method, cprs_text),
+                                 daemon=True).start()
+            else:
+                # CPRS only
+                threading.Thread(target=self._run_ai,
+                                 args=(prompt, button_name, data_method, cprs_text),
+                                 daemon=True).start()
+
+    def _on_cprs_data(self, medical_data, prompt, button_name, data_method, cache_key):
+        if not medical_data:
+            self.root.after(0, lambda: self._on_error("No CPRS data received"))
+            return
+        cprs_method = cache_key[1]
+        if cprs_method != "current_note":
+            cprs_data_cache[cache_key] = medical_data
+
+        source = DATA_METHODS.get(data_method, {}).get('source', 'cprs')
+        if source == 'both':
+            threading.Thread(target=self._fetch_jlv_and_ask,
+                             args=(prompt, button_name, data_method, medical_data),
+                             daemon=True).start()
+        else:
+            threading.Thread(target=self._run_ai,
+                             args=(prompt, button_name, data_method, medical_data),
+                             daemon=True).start()
+
+    def _fetch_jlv_and_ask(self, prompt, button_name, data_method, cprs_text):
+        """Fetch JLV data on-demand then run AI."""
+        self.root.after(0, lambda: self.set_status("processing", "Fetching JLV Data…"))
+        print(f"\n[DATA FETCH] {'='*50}")
+        print(f"[DATA FETCH] Starting on-demand JLV fetch for method: {data_method}")
+        fetch_start = time.time()
+
+        future = asyncio.run_coroutine_threadsafe(
+            self._async_fetch_jlv(data_method), self.loop)
+        try:
+            jlv_text = future.result(timeout=300)
+        except Exception as e:
+            print(f"[DATA FETCH] ✗ JLV fetch error: {e}")
+            jlv_text = ""
+
+        fetch_elapsed = time.time() - fetch_start
+        jlv_chars = len(jlv_text) if jlv_text else 0
+        print(f"[DATA FETCH] ✓ JLV data fetched: {jlv_chars:,} chars in {fetch_elapsed:.1f}s")
+
+        # Combine
+        combined = ""
+        if cprs_text:
+            print(f"[DATA FETCH] CPRS pipe data: {len(cprs_text):,} chars")
+            combined += f"=== CPRS DATA ===\n{cprs_text}\n\n"
+        if jlv_text:
+            combined += f"=== JLV DATA ===\n{jlv_text}\n\n"
+
+        print(f"[DATA FETCH] Combined data: {len(combined):,} chars")
+        print(f"[DATA FETCH] Total data fetch time: {fetch_elapsed:.1f}s")
+        print(f"[DATA FETCH] {'='*50}")
+
+        if not combined.strip():
+            self.root.after(0, lambda: self._on_error("No data available from CPRS or JLV"))
+            return
+
+        self._run_ai(prompt, button_name, data_method, combined)
+
+    async def _async_fetch_jlv(self, data_method):
+        """Async JLV data fetch — returns combined text. CITC + VA fetched in parallel."""
+        exclusion_words = load_exclusion_words()
+
+        # health_summary_4yr and progress_notes now pull both VA summaries + CITC from JLV
+        need_citc = data_method in ('jlv_citc', 'jlv_all', 'cprs_and_jlv',
+                                    'health_summary_4yr', 'progress_notes')
+        need_va = data_method in ('jlv_va_summaries', 'jlv_all', 'cprs_and_jlv',
+                                  'health_summary_4yr', 'progress_notes')
+
+        # Build tasks for parallel fetch
+        citc_task = None
+        va_task = None
+
+        if need_citc and (self._cached_citc is None or current_patient_token not in jlv_data_cache):
+            citc_task = asyncio.ensure_future(fetch_citc_records())
+            print("[DATA FETCH] CITC: Fetching in parallel…")
+        elif need_citc:
+            print(f"[DATA FETCH] CITC: Using cached data ({len(self._cached_citc)} records)")
+
+        if need_va and (self._cached_va_summaries is None or current_patient_token not in jlv_data_cache):
+            va_task = asyncio.ensure_future(fetch_va_summaries())
+            print("[DATA FETCH] VA Summaries: Fetching in parallel…")
+        elif need_va:
+            print(f"[DATA FETCH] VA Summaries: Using cached data ({len(self._cached_va_summaries)} sites)")
+
+        # Await both concurrently
+        if citc_task and va_task:
+            print("[DATA FETCH] ⚡ Both CITC + VA fetching in parallel")
+            citc_result, va_result = await asyncio.gather(citc_task, va_task)
+        elif citc_task:
+            citc_result = await citc_task
+            va_result = None
+        elif va_task:
+            citc_result = None
+            va_result = await va_task
+        else:
+            citc_result = None
+            va_result = None
+
+        # Update caches
+        if citc_result is not None:
+            self._cached_citc = citc_result
+        if va_result is not None:
+            self._cached_va_summaries = va_result
+
+        # Build text parts
+        parts = []
+        if need_citc and self._cached_citc is not None:
+            parts.append(_citc_records_to_text(self._cached_citc, exclusion_words))
+        if need_va and self._cached_va_summaries is not None:
+            parts.append(_va_summaries_to_text(self._cached_va_summaries, HEALTH_SUMMARY_SECTIONS, exclusion_words))
+
+        # Cache for this patient
+        if current_patient_token:
+            jlv_data_cache[current_patient_token] = {
+                'citc': self._cached_citc,
+                'va_summaries': self._cached_va_summaries,
+            }
+
+        return '\n\n'.join(p for p in parts if p)
+
+    # ---- AI processing ----
+
+    def _run_ai(self, prompt, button_name, data_method, medical_data):
+        """Run AI query in background thread (Call_LLM, not Copilot)."""
+        try:
+            overall_start = time.time()
+            self.root.after(0, lambda: self.set_status("processing", "Filtering Data…"))
+            print(f"\n[AI] {'='*50}")
+            print(f"[AI] Processing query: {button_name or 'Ask AI'}")
+            print(f"[AI] Prompt: {prompt[:300]}{'…' if len(prompt) > 300 else ''}")
+            print(f"[AI] Input data: {len(medical_data):,} chars")
+            exclusion_words = load_exclusion_words()
+
+            # Note exclusion — only for CPRS pipe data.  JLV data has
+            # already been filtered per-site in _va_summaries_to_text()
+            # which targets only the PN section and preserves RXOP etc.
+            source = DATA_METHODS.get(data_method, {}).get('source', 'cprs')
+            if exclusion_words and source == 'cprs':
+                notes = parse_notes_from_blob(medical_data)
+                if notes:
+                    orig_count = len(notes)
+                    print(f"[AI] Found {orig_count} notes with Local Title markers — applying exclusion filter")
+                    filtered, excluded = filter_notes_by_exclusion(notes, exclusion_words)
+                    medical_data = reassemble_notes_to_blob(filtered)
+                    print(f"[AI] Note exclusion filtering: {orig_count} → {len(filtered)} kept, {excluded} excluded")
+                else:
+                    print(f"[AI] No 'Local Title:' markers found in data — skipping note exclusion")
+            elif exclusion_words:
+                print(f"[AI] Skipping blob-level note exclusion — JLV data already filtered per-site")
+
+            # Section filtering — only for CPRS-pipe data that hasn't been
+            # pre-filtered.  JLV VA summaries are already filtered per-site
+            # in _va_summaries_to_text(), so a second pass here would mangle
+            # the combined multi-site + CITC text and drop sections.
+            if source == 'cprs':
+                pre_len = len(medical_data)
+                medical_data = filter_health_summary_sections(medical_data)
+                print(f"[AI] Section filtering (CPRS pipe): {pre_len:,} → {len(medical_data):,} chars")
+            else:
+                print(f"[AI] Skipping section filter — JLV data already filtered per-site")
+
+            # Diagnostic: confirm key sections survived the pipeline
+            rxop_present = 'RXOP' in medical_data
+            print(f"[AI] RXOP in final data: {rxop_present}")
+
+            # Store for search
+            self._last_cprs_data = medical_data
+
+            est_tokens = len(medical_data) // 3
+            print(f"[FILTER] {'═'*50}")
+            print(f"[FILTER] FILTERING SUMMARY")
+            print(f"[FILTER]   Final data size: {len(medical_data):,} chars (~{est_tokens:,} tokens)")
+            print(f"[FILTER] {'═'*50}")
+
+            print(f"\n[LLM] {'='*50}")
+            print(f"[LLM] Starting AI processing — {len(medical_data):,} chars of filtered data")
+            self.root.after(0, lambda: self.set_status("processing", "Asking AI…"))
+            llm_start = time.time()
+
+            chunks = create_intelligent_chunks(medical_data)
+
+            if len(chunks) == 1:
+                print(f"[LLM] Single chunk mode ({len(chunks[0]):,} chars)")
+                full_prompt = f"{prompt}\n\nMEDICAL DATA:\n{chunks[0]}"
+                chunk_start = time.time()
+                response = Call_LLM(full_prompt, DEFAULT_AI_PROMPT,
+                                    document_title=button_name or "Ask AI")
+                print(f"[LLM] ✓ LLM response received in {time.time()-chunk_start:.1f}s")
+            else:
+                # Multi-chunk: process ALL in parallel then synthesize
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                n_chunks = len(chunks)
+                print(f"[LLM] Multi-chunk PARALLEL mode: {n_chunks} chunks")
+                self.root.after(0, lambda: self.set_status(
+                    "processing", f"AI: {n_chunks} chunks in parallel…"))
+
+                def _process_chunk(i, chunk):
+                    cp = (f"Answer based on the data below (part {i} of {n_chunks}):\n\n"
+                          f"QUESTION: {prompt}\n\nMEDICAL DATA:\n{chunk}")
+                    t0 = time.time()
+                    r = Call_LLM(cp, DEFAULT_AI_PROMPT, document_title=f"Chunk {i}")
+                    elapsed = time.time() - t0
+                    return i, r, elapsed
+
+                chunk_results = [None] * n_chunks
+                with ThreadPoolExecutor(max_workers=min(n_chunks, 5)) as pool:
+                    futures = {pool.submit(_process_chunk, i, c): i
+                               for i, c in enumerate(chunks, 1)}
+                    done_count = 0
+                    for future in as_completed(futures):
+                        i, r, elapsed = future.result()
+                        done_count += 1
+                        if r and not r.startswith("Error:"):
+                            chunk_results[i - 1] = r
+                            print(f"[LLM]   ✓ Chunk {i} done in {elapsed:.1f}s ({done_count}/{n_chunks})")
+                        else:
+                            print(f"[LLM]   ✗ Chunk {i} failed in {elapsed:.1f}s: {r}")
+                        self.root.after(0, lambda d=done_count, n=n_chunks:
+                                       self.set_status("processing", f"AI: {d}/{n} chunks done…"))
+                chunk_results = [r for r in chunk_results if r]
+
+                if not chunk_results:
+                    self.root.after(0, lambda: self._on_error("All AI chunks failed"))
+                    return
+
+                # Synthesize
+                self.root.after(0, lambda: self.set_status("processing", "Synthesizing…"))
+                print(f"[LLM] Synthesizing {len(chunk_results)} chunk results…")
+                syn_start = time.time()
+                syn = (f"Synthesize these partial answers into ONE cohesive answer.\n\n"
+                       f"ORIGINAL QUESTION: {prompt}\n\n"
+                       + '\n\n'.join(f"--- SECTION {i} ---\n{r}"
+                                     for i, r in enumerate(chunk_results, 1))
+                       + "\n\nCombine into one well-organized answer. Remove redundancy.")
+                response = Call_LLM(syn, "You are a medical summarisation assistant.",
+                                    document_title="Synthesis")
+                print(f"[LLM] ✓ Synthesis done in {time.time()-syn_start:.1f}s")
+
+            llm_elapsed = time.time() - llm_start
+            total_elapsed = time.time() - overall_start
+            print(f"[LLM] {'-'*50}")
+            print(f"[LLM] ⏱  LLM processing time: {llm_elapsed:.1f}s")
+            print(f"[LLM] ⏱  Total query time (filter + LLM): {total_elapsed:.1f}s")
+            print(f"[LLM] {'='*50}\n")
+
+            if response and not response.startswith("Error:"):
+                self.root.after(0, lambda: self._show_result(
+                    button_name or "Ask AI", response, medical_data, data_method))
+            else:
+                err_detail = response or "No AI response"
+                print(f"[LLM] ✗ ERROR:\n{err_detail}")
+                self.root.after(0, lambda e=err_detail: self._on_error(e))
+
+        except Exception as e:
+            traceback.print_exc()
+            self.root.after(0, lambda: self._on_error(str(e)))
+
+    # ---- Search handler ----
+
+    def _on_search(self):
+        text = self.search_entry.get().strip()
+        if not text:
+            messagebox.showwarning("Empty", "Enter search text first")
+            return
+        self.set_status("processing", "Searching…")
+        self._disable_controls()
+        threading.Thread(target=self._run_search, args=(text,), daemon=True).start()
+
+    def _run_search(self, text):
+        try:
+            results = perform_search(
+                text,
+                cprs_data=self._last_cprs_data,
+                citc_records=self._cached_citc,
+                va_summaries=self._cached_va_summaries,
+            )
+            if not results:
+                self.root.after(0, lambda: self._show_search_results(
+                    f"No matches for '{text}'", [], text))
+            else:
+                formatted = self._format_search(results, text)
+                self.root.after(0, lambda: self._show_search_results(
+                    formatted, results, text))
+        except Exception as e:
+            traceback.print_exc()
+            self.root.after(0, lambda: self._on_error(f"Search error: {e}"))
+
+    def _format_search(self, results, text):
+        out = f"Search Results for '{text}'\n{'='*60}\n"
+        out += f"Found {len(results)} matches:\n\n"
+        for i, r in enumerate(results[:30], 1):
+            mc = r.get('match_count', 1)
+            out += f"[RESULT_HEADER]{i}. {r['source_title']} ({mc} match{'es' if mc>1 else ''})\n"
+            out += f"   Source: {r['source_type']} — {r.get('metadata',{}).get('site','')}\n"
+            out += f"   Context: …{r['highlighted_snippet']}…\n"
+            out += f"   [DETAIL-{i}]\n\n"
+        if len(results) > 30:
+            out += f"…and {len(results)-30} more\n"
+        return out
+
+    def _show_search_results(self, formatted, results, search_text):
+        self.set_status("idle")
+        self._enable_controls()
+        SearchResultsPopup(self.root, formatted, results, search_text)
+
+    # ---- Result display ----
+
+    def _show_result(self, title, response_text, raw_data, data_method, record_history=True):
+        self.set_status("result_ready")
+        self._enable_controls()
+
+        if self.result_window and tk.Toplevel.winfo_exists(self.result_window):
+            self.result_window.destroy()
+        self.result_window = tk.Toplevel(self.root)
+        self.result_window.title(f"BAM On-Demand: {title}")
+        self.result_window.geometry("700x600+100+100")
+        self.result_window.attributes('-topmost', True)
+        self.result_window.lift()
+
+        hdr = tk.Frame(self.result_window, bg="#f0f0f0")
+        hdr.pack(fill=tk.X, padx=10, pady=5)
+        tk.Label(hdr, text=f"Patient: {current_patient_name or jlv_patient_name or 'Unknown'} "
+                           f"(Last 4: {current_patient_last4 or 'N/A'})",
+                 font=("Arial", 9, "bold"), bg="#f0f0f0").pack(anchor=tk.W)
+        source_lbl = DATA_METHODS.get(data_method, {}).get('display', data_method)
+        tk.Label(hdr, text=f"Data: {source_lbl}", font=("Arial", 8), bg="#f0f0f0",
+                 fg="gray").pack(anchor=tk.W)
+
+        txt = scrolledtext.ScrolledText(self.result_window, wrap=tk.WORD,
+                                        font=("Times New Roman", 12))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        txt.insert("1.0", response_text)
+        txt.config(state=tk.DISABLED)
+
+        btn_frame = tk.Frame(self.result_window)
+        btn_frame.pack(fill=tk.X, padx=10, pady=5)
+        tk.Button(btn_frame, text="Copy to Clipboard",
+                  command=lambda: self._copy(response_text)).pack(side=tk.LEFT)
+        if raw_data:
+            tk.Button(btn_frame, text="View Raw Data",
+                      command=lambda: self._show_raw(raw_data, data_method)).pack(side=tk.LEFT, padx=10)
+
+        # History
+        if record_history:
+            query_history.append({
+                'timestamp': datetime.now(),
+                'button_name': title,
+                'answer': response_text,
+                'patient_name': current_patient_name or jlv_patient_name,
+                'patient_last4': current_patient_last4 or '',
+                'raw_data': raw_data,
+                'data_method': data_method,
+            })
+            if len(query_history) > 20:
+                query_history.pop(0)
+
+    def _copy(self, text):
+        plain = re.sub('<[^<]+?>', '', text)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(plain)
+        messagebox.showinfo("Copied", "Copied to clipboard")
+
+    def _show_raw(self, raw, method):
+        win = tk.Toplevel(self.root)
+        win.title(f"Raw Data ({method})")
+        win.geometry("900x600")
+        txt = scrolledtext.ScrolledText(win, wrap=tk.WORD, font=("Courier New", 9))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        txt.insert("1.0", raw)
+        txt.config(state=tk.DISABLED)
+
+    # ---- Error / timeout ----
+
+    def _on_error(self, msg):
+        self.set_status("idle")
+        self._enable_controls()
+        messagebox.showerror("Error", f"Failed: {msg}")
+
+    def _timeout(self, rid):
+        if rid in self.pending_requests:
+            del self.pending_requests[rid]
+            self.root.after(0, lambda: self._on_error("Request timed out"))
+
+    # ---- Pipe data callback ----
+
+    def _on_pipe_data(self, packet):
+        sentinel = packet.get('sentinel')
+        rid = packet.get('request_id')
+        if rid not in self.pending_requests:
+            return
+        info = self.pending_requests.pop(rid)
+        cb = info['callback']
+
+        if sentinel == 'CPRS_PATIENT_INFO':
+            self.root.after(0, lambda: cb(packet.get('patient', {})))
+        elif sentinel == 'CPRS_BOOSTER_DATA':
+            b64 = packet.get('medical_data_b64', '')
+            if b64:
+                try:
+                    text = base64.b64decode(b64).decode('utf-8')
+                    self.root.after(0, lambda t=text: cb(t))
+                except Exception as e:
+                    print(f"[PIPE] Decode error: {e}")
+            else:
+                self.root.after(0, lambda: cb(''))
+
+    # ---- History ----
+
+    def _show_history(self):
+        # If history window already open, bring it to front
+        if self._history_window and tk.Toplevel.winfo_exists(self._history_window):
+            self._history_window.lift()
+            self._history_window.focus_force()
+            return
+        win = tk.Toplevel(self.root)
+        self._history_window = win
+        win.title("BAM On-Demand: History")
+        win.geometry("900x700")
+        if not query_history:
+            tk.Label(win, text="No history yet", font=("Arial", 12)).pack(pady=20)
+            return
+        hdr = tk.Frame(win, bg="#f0f0f0")
+        hdr.pack(fill=tk.X, padx=10, pady=10)
+        tk.Label(hdr, text="Query History", font=("Arial", 14, "bold"), bg="#f0f0f0").pack()
+        lf = tk.Frame(win)
+        lf.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        sb = tk.Scrollbar(lf)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        lb = tk.Listbox(lf, yscrollcommand=sb.set, font=("Arial", 10), height=30)
+        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.config(command=lb.yview)
+        for e in reversed(query_history):
+            ts = e['timestamp'].strftime("%m/%d/%Y %I:%M %p")
+            lb.insert(tk.END, f"{ts} | {e['button_name']} | {e.get('patient_name','?')}")
+
+        def on_sel(evt):
+            sel = lb.curselection()
+            if sel:
+                entry = query_history[len(query_history) - 1 - sel[0]]
+                self._show_result(entry['button_name'], entry['answer'],
+                                  entry.get('raw_data'), entry.get('data_method', ''),
+                                  record_history=False)
+        lb.bind('<<ListboxSelect>>', on_sel)
+
+    # ---- Exclusion editor ----
+
+    def _show_exclusion_editor(self):
+        win = tk.Toplevel(self.root)
+        win.title("Exclusions")
+        win.geometry("500x600")
+        hdr = tk.Frame(win, bg="#f0f0f0")
+        hdr.pack(fill=tk.X, padx=10, pady=10)
+        tk.Label(hdr, text="Excluded Note Title Words",
+                 font=("Arial", 12, "bold"), bg="#f0f0f0").pack()
+        tk.Label(hdr, text="Notes with these words will be excluded from AI and search",
+                 font=("Arial", 9), bg="#f0f0f0").pack()
+        lf = tk.Frame(win)
+        lf.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        sb = tk.Scrollbar(lf)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        lb = tk.Listbox(lf, yscrollcommand=sb.set, font=("Arial", 10))
+        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.config(command=lb.yview)
+
+        def load():
+            lb.delete(0, tk.END)
+            for w in load_exclusion_words():
+                lb.insert(tk.END, w)
+        load()
+
+        bf = tk.Frame(win)
+        bf.pack(fill=tk.X, padx=10, pady=10)
+        af = tk.Frame(bf)
+        af.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(af, text="Add word:", font=("Arial", 9)).pack(side=tk.LEFT, padx=(0, 5))
+        ent = tk.Entry(af, font=("Arial", 10), width=20)
+        ent.pack(side=tk.LEFT, padx=(0, 5))
+
+        def add():
+            w = ent.get().strip()
+            if not w:
+                return
+            cur = load_exclusion_words()
+            if w.lower() in cur:
+                messagebox.showinfo("Exists", f"'{w}' already in list")
+                return
+            with open(EXCLUSION_FILE_PATH, 'a', encoding='utf-8') as f:
+                f.write(f"\n{w}")
+            load()
+            ent.delete(0, tk.END)
+
+        tk.Button(af, text="Add", command=add, bg="#4CAF50", fg="white").pack(side=tk.LEFT)
+
+        def delete():
+            sel = lb.curselection()
+            if not sel:
+                return
+            w = lb.get(sel[0])
+            if messagebox.askyesno("Confirm", f"Delete '{w}'?"):
+                words = [x for x in load_exclusion_words() if x != w.lower()]
+                with open(EXCLUSION_FILE_PATH, 'w', encoding='utf-8') as f:
+                    f.write('\n'.join(words))
+                load()
+
+        tk.Button(bf, text="Delete Selected", command=delete,
+                  bg="#f44336", fg="white", font=("Arial", 9)).pack()
+
+    # ---- Run ----
+
+    def run(self):
+        self.root.mainloop()
+
+
+# ============================================================================
+# SEARCH RESULTS POPUP
+# ============================================================================
+
+class SearchResultsPopup:
+    """Popup to display free-text search results with detail buttons."""
+    def __init__(self, parent, formatted_text, results, search_text):
+        self.results = results
+        self.search_text = search_text
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Search Results")
+        self.win.geometry("1000x600")
+
+        main = ttk.Frame(self.win)
+        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        ttk.Label(main, text="Search Results",
+                  font=("Times New Roman", 14, "bold")).pack(anchor=tk.W, pady=(0, 10))
+
+        cf = ttk.Frame(main)
+        cf.pack(fill=tk.BOTH, expand=True)
+        sb = tk.Scrollbar(cf, width=24)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.canvas = tk.Canvas(cf, yscrollcommand=sb.set)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.config(command=self.canvas.yview)
+        self.content = ttk.Frame(self.canvas)
+        self.cw = self.canvas.create_window((0, 0), window=self.content, anchor=tk.NW)
+        self.content.bind("<Configure>",
+                          lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>",
+                         lambda e: self.canvas.itemconfig(self.cw, width=e.width))
+        self.win.bind("<MouseWheel>",
+                      lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        self._render(formatted_text)
+
+        bf = ttk.Frame(main)
+        bf.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(bf, text="Close", command=self.win.destroy).pack(side=tk.RIGHT)
+
+    def _render(self, text):
+        for line in text.split('\n'):
+            dm = re.search(r'\[DETAIL-(\d+)\]', line)
+            if dm:
+                idx = int(dm.group(1)) - 1
+                row = ttk.Frame(self.content)
+                row.pack(fill=tk.X, padx=30, pady=3)
+                before = line[:dm.start()].strip()
+                if before:
+                    ttk.Label(row, text=before, font=("Times New Roman", 12)).pack(side=tk.LEFT)
+                ttk.Button(row, text=f"View Detail [{idx+1}]",
+                           command=lambda i=idx: self._detail(i)).pack(side=tk.LEFT, padx=20)
+            elif line.startswith('[RESULT_HEADER]'):
+                ttk.Label(self.content, text=line.replace('[RESULT_HEADER]', ''),
+                          font=("Times New Roman", 14, "bold")).pack(anchor=tk.W, padx=5, pady=(8, 2))
+            elif line.strip().startswith('='):
+                ttk.Separator(self.content, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=5, pady=2)
+            elif line.strip():
+                ttk.Label(self.content, text=line, font=("Times New Roman", 12),
+                          wraplength=900, justify=tk.LEFT).pack(anchor=tk.W, padx=30, pady=1)
+
+    def _detail(self, idx):
+        if idx >= len(self.results):
+            return
+        r = self.results[idx]
+        dw = tk.Toplevel(self.win)
+        dw.title(f"Detail: {r['source_title']}")
+        dw.geometry("900x600")
+        txt = scrolledtext.ScrolledText(dw, wrap=tk.WORD, font=("Times New Roman", 12))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        txt.tag_configure("hl", background="yellow", font=("Times New Roman", 12, "bold"))
+        content = r.get('full_content', r.get('snippet', ''))
+        # Insert with highlighting
+        pat = re.compile(re.escape(self.search_text), re.IGNORECASE)
+        pos = 0
+        for m in pat.finditer(content):
+            txt.insert(tk.END, content[pos:m.start()])
+            txt.insert(tk.END, m.group(), "hl")
+            pos = m.end()
+        txt.insert(tk.END, content[pos:])
+        txt.config(state=tk.DISABLED)
+
+
+# ============================================================================
+# ENTRY POINT
+# ============================================================================
+
+if __name__ == "__main__":
+    print("\n" + "="*70)
+    print("[BAM ON-DEMAND] Starting…")
+    print(f"[BAM ON-DEMAND] JLV Headless: {Headless}")
+    print(f"[BAM ON-DEMAND] Edge Profile: {BAM_EDGE_PROFILE_DIR}")
+    print(f"[BAM ON-DEMAND] Default Method: {DEFAULT_GUI_METHOD} → source: {DATA_METHODS[DEFAULT_GUI_METHOD]['source']}")
+    print("="*70 + "\n")
+    app = BAMOnDemandGUI()
+    app.run()
