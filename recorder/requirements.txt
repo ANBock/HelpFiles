@@ -1,0 +1,4 @@
+playwright>=1.44.0
+pynput>=1.7.6
+pywinauto>=0.6.8; sys_platform == "win32"
+comtypes>=1.2.0; sys_platform == "win32"
